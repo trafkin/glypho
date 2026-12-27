@@ -272,6 +272,32 @@ impl Drop for SseClientGuard {
     }
 }
 
+/// Render the watched-file chips for the navbar. Styling lives in the
+/// stylesheet (`.file-chip`); the active file gets the `active` class.
+fn file_chips_html(watched_files: &[PathBuf], active: Option<&PathBuf>) -> String {
+    watched_files
+        .iter()
+        .map(|path| {
+            let filename = path
+                .file_name()
+                .unwrap_or_default()
+                .to_os_string()
+                .into_string()
+                .unwrap_or_default();
+            let string_path = path
+                .clone()
+                .into_os_string()
+                .into_string()
+                .unwrap_or_default();
+            let active_class = if active == Some(path) { " active" } else { "" };
+            format!(
+                "<button class='file-chip{active_class}' data-on:click=\"$file = '{string_path}';@get('/update')\">{filename}</button>"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub async fn event_handler(
     State(state): State<Arc<AppState>>,
     ReadSignals(signals): ReadSignals<Signals>,
@@ -290,15 +316,19 @@ pub async fn event_handler(
             };
 
             if signals.first {
+                let active = { local_state.lock().await.active_file.clone() };
                 // Always clear the `first` flag so clients don't re-run the
-                // initialization branch on a later reconnect.
-                let patch = PatchSignals::new(r#"{"first": false}"#);
+                // initialization branch on a later reconnect; publish the
+                // active file so the navbar path reflects CLI-opened files.
+                let patch = PatchSignals::new(
+                    serde_json::json!({"first": false, "file": active}).to_string(),
+                );
                 let sse_event = patch.write_as_axum_sse_event();
                 yielder.yield_item(Ok(sse_event)).await;
 
                 // With no active file (server mode, empty) there is nothing to
                 // render; the open-file form stays visible in the page.
-                if let Some(file) = { local_state.lock().await.active_file.clone() } {
+                if let Some(file) = active {
                     let buffer = {
                         local_state
                             .lock()
@@ -336,31 +366,14 @@ pub async fn event_handler(
                     yielder.yield_item(Ok(sse_event)).await;
                 }
             }
-            let len = { state.lock().await.watched_files.len() };
-            if len > 1 {
-                let mut buttons = vec![];
-                for path in state.lock().await.watched_files.iter() {
-                    let filename = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_os_string()
-                        .into_string()
-                        .unwrap_or_default();
-                    let string_path = path
-                        .clone()
-                        .into_os_string()
-                        .into_string()
-                        .unwrap_or_default();
-
-                    let button = format!(
-                        "<button id ='{string_path}' class='rounded-md px-5 py-2.5 leading-5 font-semibold' data-on:click=\"$file = '{string_path}';@get('/update')\" >{filename}</button><br />"
-                    );
-                    buttons.push(button);
-                }
-
-                let patch = PatchElements::new(buttons.join("\n"))
-                    .selector("nav#navbar")
-                    .mode(ElementPatchMode::Replace);
+            let (watched, active) = {
+                let s = state.lock().await;
+                (s.watched_files.clone(), s.active_file.clone())
+            };
+            if watched.len() > 1 {
+                let patch = PatchElements::new(file_chips_html(&watched, active.as_ref()))
+                    .selector("#file-chips")
+                    .mode(ElementPatchMode::Inner);
                 let sse_event = patch.write_as_axum_sse_event();
                 yielder.yield_item(Ok(sse_event)).await;
             }
@@ -370,25 +383,14 @@ pub async fn event_handler(
             while let Ok(signal_events) = events.recv().await {
                 match signal_events {
                     SignalEvents::AddedNewFile => {
-                        let mut buttons = vec![];
-                        for path in state.lock().await.watched_files.iter() {
-                            let filename = path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_os_string()
-                                .into_string()
-                                .unwrap();
-                            let string_path = path.clone().into_os_string().into_string().unwrap();
-
-                            let button = format!(
-                                "<button id ='{string_path}' class='rounded-md px-5 py-2.5 leading-5 font-semibold' data-on:click=\"$file = '{string_path}';@get('/update')\">{filename}</button><br />"
-                            );
-                            buttons.push(button);
-                        }
-                        let html = buttons.join("\n");
-                        let patch = PatchElements::new(html)
-                            .selector("nav#navbar")
-                            .mode(ElementPatchMode::Inner);
+                        let (watched, active) = {
+                            let s = local_state.lock().await;
+                            (s.watched_files.clone(), s.active_file.clone())
+                        };
+                        let patch =
+                            PatchElements::new(file_chips_html(&watched, active.as_ref()))
+                                .selector("#file-chips")
+                                .mode(ElementPatchMode::Inner);
                         let sse_event = patch.write_as_axum_sse_event();
                         yielder.yield_item(Ok(sse_event)).await;
                     }
@@ -456,6 +458,25 @@ pub async fn event_handler(
                             let sse_event = script.write_as_axum_sse_event();
                             yielder.yield_item(Ok(sse_event)).await;
                         }
+
+                        // Refresh chips so the active highlight follows the switch.
+                        let (watched, active) = {
+                            let s = local_state.lock().await;
+                            (s.watched_files.clone(), s.active_file.clone())
+                        };
+                        if watched.len() > 1 {
+                            let patch =
+                                PatchElements::new(file_chips_html(&watched, active.as_ref()))
+                                    .selector("#file-chips")
+                                    .mode(ElementPatchMode::Inner);
+                            let sse_event = patch.write_as_axum_sse_event();
+                            yielder.yield_item(Ok(sse_event)).await;
+                        }
+                        let patch = PatchSignals::new(
+                            serde_json::json!({"file": active}).to_string(),
+                        );
+                        let sse_event = patch.write_as_axum_sse_event();
+                        yielder.yield_item(Ok(sse_event)).await;
                     }
                 };
             }
@@ -1179,6 +1200,15 @@ Custom HTML content
         assert!(html.contains("<div") || html.contains("custom"));
     }
 
+    #[test]
+    fn test_file_chips_html_active_and_click_preserved() {
+        let a = PathBuf::from("/tmp/a.md");
+        let b = PathBuf::from("/tmp/b.md");
+        let html = file_chips_html(&[a.clone(), b], Some(&a));
+        assert!(html.contains("<button class='file-chip active' data-on:click=\"$file = '/tmp/a.md';@get('/update')\">a.md</button>"));
+        assert!(html.contains("<button class='file-chip' data-on:click=\"$file = '/tmp/b.md';@get('/update')\">b.md</button>"));
+        assert_eq!(file_chips_html(&[], None), "");
+    }
     // ==================== File Operations Tests ====================
 
     #[tokio::test]

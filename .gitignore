@@ -11,3 +11,4 @@
 .pi
 /daemon.sock
 /.codegraph
+/.stitch
