@@ -287,6 +287,15 @@ main {
 	padding: 0.25em 0;
 }
 
+/* MathJax v4 CHTML clips each glyph to its metric box (for selection
+   backgrounds and scrollbars). With system fallback fonts — e.g. Firefox/Zen
+   with browser.display.use_document_fonts=0 — glyph ink overflows those
+   MathJax metric boxes and gets sliced. Dropping the clip renders whole
+   glyphs and is pixel-identical when the MathJax fonts do load. */
+mjx-container mjx-c {
+	clip-path: none !important;
+}
+
 /* ── Open-file empty state ───────────────────────────────── */
 
 .open-form {

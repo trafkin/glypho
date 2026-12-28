@@ -298,6 +298,9 @@ fn file_chips_html(watched_files: &[PathBuf], active: Option<&PathBuf>) -> Strin
         .join("\n")
 }
 
+const RENDER_SCRIPT: &str =
+    "Prism.highlightAllUnder(document.querySelector('article#markdown'));window.glyphoTypeset();";
+
 pub async fn event_handler(
     State(state): State<Arc<AppState>>,
     ReadSignals(signals): ReadSignals<Signals>,
@@ -359,9 +362,7 @@ pub async fn event_handler(
                     let sse_event = patch.write_as_axum_sse_event();
                     yielder.yield_item(Ok(sse_event)).await;
 
-                    let script = ExecuteScript::new(
-                        "Prism.highlightAllUnder(document.querySelector('article#markdown'));MathJax.typeset();",
-                    );
+                    let script = ExecuteScript::new(RENDER_SCRIPT);
                     let sse_event = script.write_as_axum_sse_event();
                     yielder.yield_item(Ok(sse_event)).await;
                 }
@@ -406,9 +407,7 @@ pub async fn event_handler(
                             let sse_event = patch.write_as_axum_sse_event();
                             yielder.yield_item(Ok(sse_event)).await;
 
-                            let script = ExecuteScript::new(
-                                "Prism.highlightAllUnder(document.querySelector('article#markdown'));MathJax.typeset();",
-                            );
+                            let script = ExecuteScript::new(RENDER_SCRIPT);
                             let sse_event = script.write_as_axum_sse_event();
                             yielder.yield_item(Ok(sse_event)).await;
                         }
@@ -452,9 +451,7 @@ pub async fn event_handler(
                             let sse_event = patch.write_as_axum_sse_event();
                             yielder.yield_item(Ok(sse_event)).await;
 
-                            let script = ExecuteScript::new(
-                                "Prism.highlightAllUnder(document.querySelector('article#markdown'));MathJax.typeset();",
-                            );
+                            let script = ExecuteScript::new(RENDER_SCRIPT);
                             let sse_event = script.write_as_axum_sse_event();
                             yielder.yield_item(Ok(sse_event)).await;
                         }

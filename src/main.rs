@@ -1,10 +1,16 @@
 mod cli;
 mod error;
+mod mathjax_fonts {
+    include!(concat!(env!("OUT_DIR"), "/mathjax_fonts.rs"));
+}
 mod mcp;
 mod state;
 mod template;
 mod wikilinks;
 
+use axum::extract::Path;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Router, routing::get};
 
@@ -201,6 +207,7 @@ async fn main() -> eyre::Result<()> {
         .route("/add", post(add_file))
         .route("/open", post(open_file))
         .route("/update", get(change_active))
+        .route("/fonts/{*path}", get(font_asset))
         .nest_service("/mcp", mcp_service)
         .with_state(shared_state.clone());
 
@@ -235,6 +242,20 @@ async fn main() -> eyre::Result<()> {
     }
 
     Ok(())
+}
+
+async fn font_asset(Path(path): Path<String>) -> Response {
+    let Some((_, bytes)) = mathjax_fonts::FONT_FILES.iter().find(|(p, _)| *p == path) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let content_type = if path.ends_with(".js") {
+        "text/javascript; charset=utf-8"
+    } else if path.ends_with(".woff2") {
+        "font/woff2"
+    } else {
+        "application/octet-stream"
+    };
+    ([(header::CONTENT_TYPE, content_type)], *bytes).into_response()
 }
 
 fn logger() {
@@ -334,6 +355,37 @@ mod tests {
         let dir = runtime_dir().unwrap();
         // ProjectDirs joins the application name under XDG_RUNTIME_DIR
         assert_eq!(dir, guard._tmp.path().join("run").join("glypho"));
+    }
+
+    #[tokio::test]
+    async fn font_route_serves_embedded_assets() {
+        let app = Router::new().route("/fonts/{*path}", get(font_asset));
+        let server = axum_test::TestServer::new(app).unwrap();
+
+        let js = server
+            .get("/fonts/mathjax-newcm-font/chtml/dynamic/double-struck.js")
+            .await;
+        js.assert_status_ok();
+        assert_eq!(
+            js.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/javascript; charset=utf-8"
+        );
+
+        let woff = server
+            .get("/fonts/mathjax-newcm-font/chtml/woff2/mjx-ncm-i.woff2")
+            .await;
+        woff.assert_status_ok();
+        assert_eq!(woff.headers().get(header::CONTENT_TYPE).unwrap(), "font/woff2");
+
+        let missing = server
+            .get("/fonts/mathjax-newcm-font/chtml/dynamic/nope.js")
+            .await;
+        missing.assert_status_not_found();
+
+        let traversal = server
+            .get("/fonts/mathjax-newcm-font/chtml/../../Cargo.toml")
+            .await;
+        traversal.assert_status_not_found();
     }
 
     #[tokio::test]

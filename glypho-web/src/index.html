@@ -11,13 +11,25 @@
 		>
 		<script type="module">
 			import "./tex-mml-chtml.js";
+			import "./typeset.js";
 		</script>
 		<script>
 			MathJax = {
 				tex: {
-					inlineMath: [['$', '$'], ['\\(', '\\)']]
-				}
-				};
+					inlineMath: [ ['$','$'], ["\\(","\\)"] ],
+					displayMath: [ ['$$','$$'], ["\\[","\\]"] ],
+				},
+				chtml: {
+					fontPath: "/fonts/%%FONT%%-font",
+				},
+				options: {
+					// SRE speech/braille mathmaps are fetched from jsdelivr and
+					// stall typesetPromise when unavailable; disable them.
+					menuOptions: {
+						settings: { speech: false, braille: false, enrich: false },
+					},
+				},
+			};
 		</script>
 
 		<style>
