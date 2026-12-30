@@ -61,7 +61,7 @@
           # lib.fakeHash and rebuild to get the correct value).
           npmDeps = pkgs.fetchNpmDeps {
             src = ./glypho-web;
-            hash = "sha256-6jdKqsWod7igG22sjAOjkNBCnhuwDnQqWrd+2DwAEow=";
+            hash = "sha256-0f3pRbO+1f3CjsUjoDdB6G0JE84rtsH8ZdizF3nithc=";
           };
         in
         { inherit toolchain craneLib cargoRustFlags npmDeps pkgs muslCc; };
