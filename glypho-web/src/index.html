@@ -11,13 +11,25 @@
 		>
 		<script type="module">
 			import "./tex-mml-chtml.js";
+			import "./typeset.js";
 		</script>
 		<script>
 			MathJax = {
 				tex: {
-					inlineMath: [['$', '$'], ['\\(', '\\)']]
-				}
-				};
+					inlineMath: [ ['$','$'], ["\\(","\\)"] ],
+					displayMath: [ ['$$','$$'], ["\\[","\\]"] ],
+				},
+				chtml: {
+					fontPath: "/fonts/%%FONT%%-font",
+				},
+				options: {
+					// SRE speech/braille mathmaps are fetched from jsdelivr and
+					// stall typesetPromise when unavailable; disable them.
+					menuOptions: {
+						settings: { speech: false, braille: false, enrich: false },
+					},
+				},
+			};
 		</script>
 
 		<style>
@@ -25,20 +37,40 @@
 		</style>
 
 		<style>
+			@import "./themes/kanagawa.css";
+		</style>
+
+		<style>
 			@import "./prism.css";
 		</style>
+
+		<style id="glypho-theme">/*! GLYPHO_THEME_CSS */</style>
 
 		<script type="module">import "./datastar.js"</script>
 	</head>
 
-	<body class="bg-white text-black dark:bg-gray-900 dark:text-white">
-		<nav id="navbar" data-signals:file="" class="fixed w-full top-0 left-0">
+	<body>
+		<nav id="navbar" data-signals:file="">
+			<div class="nav-path">
+				<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true">
+					<path d="M4 1.5h5.5L13 5v9.5H4z"/>
+					<path d="M9.5 1.5V5H13"/>
+					<path d="M6 8h5M6 10.5h5"/>
+				</svg>
+				<span id="file-path" data-text="$file || 'no file open'"></span>
+			</div>
+			<div id="file-chips"></div>
 		</nav>
 
-		<main class="max-w-3xl mx-auto p-6"
-		      data-signals:first="true"
-		>
-			<article id="markdown" data-init="@get('/sse')" class="prose lg:prose-lg dark:prose-invert">
+		<main data-signals:first="true">
+			<article id="markdown" data-init="@get('/sse')">
+				<form class="open-form" data-on:submit="@post('/open')">
+					<h1>Open a Markdown file</h1>
+					<p class="hint">Point Glypho at a local file; it re-renders live as you edit.</p>
+					<label for="open-file">File path</label>
+					<input id="open-file" type="text" data-bind:file autocomplete="off" placeholder="/path/to/file.md">
+					<button type="submit">Open</button>
+				</form>
 			</article>
 		</main>
 		<script type="module">

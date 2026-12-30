@@ -19,7 +19,6 @@ use datastar::{
     prelude::{ExecuteScript, PatchElements, PatchSignals},
 };
 use eyre::bail;
-use futures::FutureExt;
 use markdown::{CompileOptions, Constructs, Options, ParseOptions};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -31,7 +30,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{
-    Mutex, MutexGuard,
+    Mutex,
     broadcast::{self, Sender},
 };
 
@@ -106,7 +105,6 @@ pub async fn watch_file(file: PathBuf, state: Arc<AppState>) {
                             .map(|(f1, f2)| f1 == f2)
                             .unwrap_or(false)
                         {
-                            // let mut s = local_state.lock().await;
                             let buffer = {
                                 local_state
                                     .lock()
@@ -149,18 +147,23 @@ pub async fn watch_file(file: PathBuf, state: Arc<AppState>) {
     }
 }
 
-pub async fn add_file(
-    State(state): State<Arc<AppState>>,
-    extract::Json(file_request): extract::Json<AddFileRequest>,
-) -> impl IntoResponse {
-    let buffer = BytesMut::with_capacity(4096);
-    let file = file_request.file.clone();
-    state
-        .lock()
-        .then(|mut s: MutexGuard<InnerState>| async move {
-            s.files.insert(file_request.file.clone(), buffer);
-        })
-        .await;
+/// Insert `file` into the tracked files (idempotently), start watching it,
+/// and broadcast `AddedNewFile` so connected browsers refresh the navbar.
+/// Returns `true` if the file was newly added to the tracked set.
+///
+/// Paths are canonicalized first so the same file reached via different
+/// spellings (relative vs absolute, symlinks) shares one tracked entry.
+pub async fn track_file(state: &Arc<AppState>, file: PathBuf) -> bool {
+    let file = std::fs::canonicalize(&file).unwrap_or(file);
+    let newly_added = {
+        let mut s = state.lock().await;
+        if s.files.contains_key(&file) {
+            false
+        } else {
+            s.files.insert(file.clone(), BytesMut::with_capacity(4096));
+            true
+        }
+    };
 
     watch_file(file, state.clone()).await;
 
@@ -170,6 +173,66 @@ pub async fn add_file(
         .event_sender
         .send(SignalEvents::AddedNewFile);
 
+    newly_added
+}
+
+/// Set `file` as the active file and broadcast `ActiveFileChanged` so
+/// connected browsers re-render it.
+pub async fn activate_file(state: &Arc<AppState>, file: PathBuf) {
+    let mut s = state.lock().await;
+    s.active_file = Some(file);
+    let _ = s.event_sender.send(SignalEvents::ActiveFileChanged);
+}
+
+/// Snapshot of the active file (when one is open) and every file Glypho
+/// currently knows about.
+pub async fn list_files(state: &Arc<AppState>) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let s = state.lock().await;
+    (s.active_file.clone(), s.files.keys().cloned().collect())
+}
+
+/// Walk `dir` respecting `.gitignore` and skipping hidden paths, collecting
+/// Markdown files (`.md`, `.markdown`) sorted for stable output.
+pub fn scan_markdown_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = ignore::WalkBuilder::new(dir)
+        .hidden(true)
+        .build()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_some_and(|ft| ft.is_file()))
+        .map(ignore::DirEntry::into_path)
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+                })
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+pub async fn add_file(
+    State(state): State<Arc<AppState>>,
+    extract::Json(file_request): extract::Json<AddFileRequest>,
+) -> impl IntoResponse {
+    track_file(&state, file_request.file).await;
+
+    Json(AddFileResponse { ok: true })
+}
+
+/// Track `file` and make it active in one request, so no tracked-but-not-
+/// active intermediate state is observable. The path is canonicalized first
+/// (resolving relative paths against the process CWD) so the active key
+/// matches the tracked key produced by `track_file`.
+pub async fn open_file(
+    State(state): State<Arc<AppState>>,
+    extract::Json(file_request): extract::Json<AddFileRequest>,
+) -> impl IntoResponse {
+    let file = std::fs::canonicalize(&file_request.file).unwrap_or(file_request.file);
+    track_file(&state, file.clone()).await;
+    activate_file(&state, file).await;
+
     Json(AddFileResponse { ok: true })
 }
 
@@ -177,22 +240,66 @@ pub async fn change_active(
     State(state): State<Arc<AppState>>,
     ReadSignals(signals): ReadSignals<Signals>,
 ) -> impl IntoResponse {
-    state
-        .lock()
-        .then(|mut s: MutexGuard<InnerState>| async move {
-            match signals.file {
-                Some(ref f) => {
-                    s.active_file = f.clone();
-                }
-                None => {
-                    debug!("file not found");
-                }
-            };
-            let _ = s.event_sender.send(SignalEvents::ActiveFileChanged);
-        })
-        .await;
+    match signals.file {
+        Some(f) => activate_file(&state, f).await,
+        None => {
+            debug!("file not found");
+            let _ = state
+                .lock()
+                .await
+                .event_sender
+                .send(SignalEvents::ActiveFileChanged);
+        }
+    }
     Json(AddFileResponse { ok: true })
 }
+
+/// RAII guard that keeps the SSE client count accurate for the lifetime of
+/// one `/sse` stream. The count drops when the stream future is dropped
+/// (client disconnect or server shutdown).
+struct SseClientGuard {
+    state: Arc<AppState>,
+}
+
+impl Drop for SseClientGuard {
+    fn drop(&mut self) {
+        // The mutex is often contended at drop time; spawn so the decrement
+        // is not lost when the lock is currently held.
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            state.lock().await.sse_client_disconnected();
+        });
+    }
+}
+
+/// Render the watched-file chips for the navbar. Styling lives in the
+/// stylesheet (`.file-chip`); the active file gets the `active` class.
+fn file_chips_html(watched_files: &[PathBuf], active: Option<&PathBuf>) -> String {
+    watched_files
+        .iter()
+        .map(|path| {
+            let filename = path
+                .file_name()
+                .unwrap_or_default()
+                .to_os_string()
+                .into_string()
+                .unwrap_or_default();
+            let string_path = path
+                .clone()
+                .into_os_string()
+                .into_string()
+                .unwrap_or_default();
+            let active_class = if active == Some(path) { " active" } else { "" };
+            format!(
+                "<button class='file-chip{active_class}' data-on:click=\"$file = '{string_path}';@get('/update')\">{filename}</button>"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+const RENDER_SCRIPT: &str =
+    "Prism.highlightAllUnder(document.querySelector('article#markdown'));window.glyphoTypeset();";
 
 pub async fn event_handler(
     State(state): State<Arc<AppState>>,
@@ -206,78 +313,68 @@ pub async fn event_handler(
             // todo!();
             let local_state = state.clone();
 
+            local_state.lock().await.sse_client_connected();
+            let _guard = SseClientGuard {
+                state: local_state.clone(),
+            };
+
             if signals.first {
-                // let mut s = local_state.lock().await;
-                let file = { local_state.lock().await.active_file.clone() };
-
-                let buffer = {
-                    local_state
-                        .lock()
-                        .await
-                        .files
-                        .get(&file)
-                        .map(|b| b.to_owned())
-                };
-                let rendered = { local_state.lock().await.render(&file) };
-
-                {
-                    let mut s = local_state.lock().await;
-                    if let Some((html, buf)) = rendered.as_ref().ok().zip(buffer) {
-                        s.reload_file(&file, buf.to_owned(), html.clone());
-                    };
-                }
-
-                // s.reload_file(file, buffer.unwrap(), rendered);
-
-                let html: String = match rendered {
-                    Ok(v) => v,
-                    Err(err) => {
-                        format!("Something weird happened:{}", err)
-                    }
-                };
-                let patch = PatchSignals::new(r#"{"first": false}"#);
-
-                let sse_event = patch.write_as_axum_sse_event();
-                yielder.yield_item(Ok(sse_event)).await;
-
-                let patch = PatchElements::new(html)
-                    .selector("article#markdown")
-                    .mode(ElementPatchMode::Inner);
-
-                let sse_event = patch.write_as_axum_sse_event();
-                yielder.yield_item(Ok(sse_event)).await;
-
-                let script = ExecuteScript::new(
-                    "Prism.highlightAllUnder(document.querySelector('article#markdown'));MathJax.typeset();",
+                let active = { local_state.lock().await.active_file.clone() };
+                // Always clear the `first` flag so clients don't re-run the
+                // initialization branch on a later reconnect; publish the
+                // active file so the navbar path reflects CLI-opened files.
+                let patch = PatchSignals::new(
+                    serde_json::json!({"first": false, "file": active}).to_string(),
                 );
-                let sse_event = script.write_as_axum_sse_event();
+                let sse_event = patch.write_as_axum_sse_event();
                 yielder.yield_item(Ok(sse_event)).await;
-            }
-            let len = { state.lock().await.watched_files.len() };
-            if len > 1 {
-                let mut buttons = vec![];
-                for path in state.lock().await.watched_files.iter() {
-                    let filename = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_os_string()
-                        .into_string()
-                        .unwrap_or_default();
-                    let string_path = path
-                        .clone()
-                        .into_os_string()
-                        .into_string()
-                        .unwrap_or_default();
 
-                    let button = format!(
-                        "<button id ='{string_path}' class='rounded-md px-5 py-2.5 leading-5 font-semibold' data-on:click=\"$file = '{string_path}';@get('/update')\" >{filename}</button><br />"
-                    );
-                    buttons.push(button);
+                // With no active file (server mode, empty) there is nothing to
+                // render; the open-file form stays visible in the page.
+                if let Some(file) = active {
+                    let buffer = {
+                        local_state
+                            .lock()
+                            .await
+                            .files
+                            .get(&file)
+                            .map(|b| b.to_owned())
+                    };
+                    let rendered = { local_state.lock().await.render(&file) };
+
+                    {
+                        let mut s = local_state.lock().await;
+                        if let Some((html, buf)) = rendered.as_ref().ok().zip(buffer) {
+                            s.reload_file(&file, buf.to_owned(), html.clone());
+                        };
+                    }
+
+                    let html: String = match rendered {
+                        Ok(v) => v,
+                        Err(err) => {
+                            format!("Something weird happened:{}", err)
+                        }
+                    };
+
+                    let patch = PatchElements::new(html)
+                        .selector("article#markdown")
+                        .mode(ElementPatchMode::Inner);
+                    let sse_event = patch.write_as_axum_sse_event();
+                    yielder.yield_item(Ok(sse_event)).await;
+
+                    let script = ExecuteScript::new(RENDER_SCRIPT);
+                    let sse_event = script.write_as_axum_sse_event();
+                    yielder.yield_item(Ok(sse_event)).await;
                 }
-
-                let patch = PatchElements::new(buttons.join("\n"))
-                    .selector("nav#navbar")
-                    .mode(ElementPatchMode::Replace);
+            }
+            let (watched, active) = {
+                let s = state.lock().await;
+                (s.watched_files.clone(), s.active_file.clone())
+            };
+            if watched.len() > 1 {
+                let patch = PatchElements::new(file_chips_html(&watched, active.as_ref()))
+                    .selector("#file-chips")
+                    .mode(ElementPatchMode::Inner);
                 let sse_event = patch.write_as_axum_sse_event();
                 yielder.yield_item(Ok(sse_event)).await;
             }
@@ -287,25 +384,14 @@ pub async fn event_handler(
             while let Ok(signal_events) = events.recv().await {
                 match signal_events {
                     SignalEvents::AddedNewFile => {
-                        let mut buttons = vec![];
-                        for path in state.lock().await.watched_files.iter() {
-                            let filename = path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_os_string()
-                                .into_string()
-                                .unwrap();
-                            let string_path = path.clone().into_os_string().into_string().unwrap();
-
-                            let button = format!(
-                                "<button id ='{string_path}' class='rounded-md px-5 py-2.5 leading-5 font-semibold' data-on:click=\"$file = '{string_path}';@get('/update')\">{filename}</button><br />"
-                            );
-                            buttons.push(button);
-                        }
-                        let html = buttons.join("\n");
-                        let patch = PatchElements::new(html)
-                            .selector("nav#navbar")
-                            .mode(ElementPatchMode::Inner);
+                        let (watched, active) = {
+                            let s = local_state.lock().await;
+                            (s.watched_files.clone(), s.active_file.clone())
+                        };
+                        let patch =
+                            PatchElements::new(file_chips_html(&watched, active.as_ref()))
+                                .selector("#file-chips")
+                                .mode(ElementPatchMode::Inner);
                         let sse_event = patch.write_as_axum_sse_event();
                         yielder.yield_item(Ok(sse_event)).await;
                     }
@@ -314,16 +400,14 @@ pub async fn event_handler(
                         // from inotify
                         // send html signals
                         let active = { local_state.lock().await.active_file.clone() };
-                        if active == updated_file {
+                        if active.as_ref() == Some(&updated_file) {
                             let patch = PatchElements::new(html)
                                 .selector("article#markdown")
                                 .mode(ElementPatchMode::Inner);
                             let sse_event = patch.write_as_axum_sse_event();
                             yielder.yield_item(Ok(sse_event)).await;
 
-                            let script = ExecuteScript::new(
-                                "Prism.highlightAllUnder(document.querySelector('article#markdown'));MathJax.typeset();",
-                            );
+                            let script = ExecuteScript::new(RENDER_SCRIPT);
                             let sse_event = script.write_as_axum_sse_event();
                             yielder.yield_item(Ok(sse_event)).await;
                         }
@@ -334,54 +418,60 @@ pub async fn event_handler(
                         yielder.yield_item(Ok(sse_event)).await;
                     }
                     SignalEvents::ActiveFileChanged => {
-                        // signal active file
-                        //
-                        let file = { local_state.lock().await.active_file.clone() };
-
-                        let buffer = {
-                            local_state
-                                .lock()
-                                .await
-                                .files
-                                .get(&file)
-                                .map(|b| b.to_owned())
-                        };
-                        let rendered = { local_state.lock().await.render(&file) };
-
-                        {
-                            let mut s = local_state.lock().await;
-                            if let Some((html, buf)) = rendered.as_ref().ok().zip(buffer) {
-                                s.reload_file(&file, buf.to_owned(), html.clone());
+                        // Render the newly active file, if any. With no active
+                        // file (server mode, empty) there is nothing to patch.
+                        if let Some(file) = { local_state.lock().await.active_file.clone() } {
+                            let buffer = {
+                                local_state
+                                    .lock()
+                                    .await
+                                    .files
+                                    .get(&file)
+                                    .map(|b| b.to_owned())
                             };
+                            let rendered = { local_state.lock().await.render(&file) };
+
+                            {
+                                let mut s = local_state.lock().await;
+                                if let Some((html, buf)) = rendered.as_ref().ok().zip(buffer) {
+                                    s.reload_file(&file, buf.to_owned(), html.clone());
+                                };
+                            }
+
+                            let html: String = match rendered {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    format!("Something weird happened:{}", err)
+                                }
+                            };
+
+                            let patch = PatchElements::new(html)
+                                .selector("article#markdown")
+                                .mode(ElementPatchMode::Inner);
+                            let sse_event = patch.write_as_axum_sse_event();
+                            yielder.yield_item(Ok(sse_event)).await;
+
+                            let script = ExecuteScript::new(RENDER_SCRIPT);
+                            let sse_event = script.write_as_axum_sse_event();
+                            yielder.yield_item(Ok(sse_event)).await;
                         }
 
-                        // s.reload_file(file, buffer.unwrap(), rendered);
-
-                        let html: String = match rendered {
-                            Ok(v) => v,
-                            Err(err) => {
-                                format!("Something weird happened:{}", err)
-                            }
+                        // Refresh chips so the active highlight follows the switch.
+                        let (watched, active) = {
+                            let s = local_state.lock().await;
+                            (s.watched_files.clone(), s.active_file.clone())
                         };
-
-                        let patch = PatchElements::new(html)
-                            .selector("article#markdown")
-                            .mode(ElementPatchMode::Inner);
-                        let sse_event = patch.write_as_axum_sse_event();
-                        yielder.yield_item(Ok(sse_event)).await;
-
-                        let script = ExecuteScript::new(
-                            "Prism.highlightAllUnder(document.querySelector('article#markdown'));MathJax.typeset();",
+                        if watched.len() > 1 {
+                            let patch =
+                                PatchElements::new(file_chips_html(&watched, active.as_ref()))
+                                    .selector("#file-chips")
+                                    .mode(ElementPatchMode::Inner);
+                            let sse_event = patch.write_as_axum_sse_event();
+                            yielder.yield_item(Ok(sse_event)).await;
+                        }
+                        let patch = PatchSignals::new(
+                            serde_json::json!({"file": active}).to_string(),
                         );
-                        let sse_event = script.write_as_axum_sse_event();
-                        yielder.yield_item(Ok(sse_event)).await;
-
-                        let script = ExecuteScript::new(
-                            "Prism.highlightAllUnder(document.querySelector('article#markdown'));MathJax.typeset();",
-                        );
-                        let sse_event = script.write_as_axum_sse_event();
-                        yielder.yield_item(Ok(sse_event)).await;
-                        let patch = PatchSignals::new(r#"{"first": false}"#);
                         let sse_event = patch.write_as_axum_sse_event();
                         yielder.yield_item(Ok(sse_event)).await;
                     }
@@ -401,16 +491,27 @@ pub async fn root(State(state): State<Arc<AppState>>) -> Html<String> {
     let local_state = state.clone();
 
     let file = { local_state.lock().await.active_file.clone() };
+    let theme_css = {
+        local_state
+            .lock()
+            .await
+            .theme_css
+            .clone()
+            .unwrap_or_default()
+    };
 
-    watch_file(file, state.clone()).await;
+    if let Some(file) = file {
+        watch_file(file, state.clone()).await;
+    }
 
-    let html = TEMPLATE.to_string();
+    // Escape any </style> inside the user CSS so it cannot close the injected tag early.
+    let theme_css = theme_css.replace("</style>", "<\\/style>");
+    let html = TEMPLATE.replace("/*! GLYPHO_THEME_CSS */", &theme_css);
     Html(html)
 }
 
 #[derive(Clone, Debug)]
 pub enum SignalEvents {
-    // WatchFile { file: PathBuf },
     AddedNewFile,
     UpdatedFile { updated_file: PathBuf, html: String },
     ActiveFileChanged,
@@ -418,10 +519,21 @@ pub enum SignalEvents {
 
 pub struct InnerState {
     files: BTreeMap<PathBuf, BytesMut>,
-    active_file: PathBuf,
+    active_file: Option<PathBuf>,
     event_sender: Sender<SignalEvents>,
     // event_reciever: Receiver<SignalEvents>,
     watched_files: Vec<PathBuf>,
+    pub theme_css: Option<String>,
+    /// Markdown files proposed by the MCP `detect_markdown_files` tool, held
+    /// so a follow-up `open_markdown_files(open_all = true)` has a referent.
+    pending_markdown_files: Vec<PathBuf>,
+    /// Port the HTTP listener bound to; set once in `main` after binding.
+    listen_port: Option<u16>,
+    /// Number of preview clients currently connected to `/sse`.
+    sse_clients: usize,
+    /// Whether glypho may open the user's browser (false when started with
+    /// `--no-browser`).
+    browser_open_allowed: bool,
 }
 
 impl InnerState {
@@ -433,10 +545,75 @@ impl InnerState {
         files.insert(first_file.clone(), buffer);
         InnerState {
             files,
-            active_file: first_file,
+            active_file: Some(first_file),
             event_sender,
             watched_files: vec![],
+            theme_css: None,
+            pending_markdown_files: vec![],
+            listen_port: None,
+            sse_clients: 0,
+            browser_open_allowed: true,
         }
+    }
+
+    /// Construct an empty state with no active file, used by `--server-mode`
+    /// where the server starts before any file is opened.
+    pub fn empty() -> Self {
+        let (event_sender, _) = broadcast::channel(32);
+        InnerState {
+            files: BTreeMap::new(),
+            active_file: None,
+            event_sender,
+            watched_files: vec![],
+            theme_css: None,
+            pending_markdown_files: vec![],
+            listen_port: None,
+            sse_clients: 0,
+            browser_open_allowed: true,
+        }
+    }
+
+    pub fn set_theme_css(&mut self, css: Option<String>) -> &mut Self {
+        self.theme_css = css;
+        self
+    }
+
+    pub fn set_pending_markdown_files(&mut self, files: Vec<PathBuf>) -> &mut Self {
+        self.pending_markdown_files = files;
+        self
+    }
+
+    pub fn pending_markdown_files(&self) -> &[PathBuf] {
+        &self.pending_markdown_files
+    }
+
+    pub fn set_listen_port(&mut self, port: u16) -> &mut Self {
+        self.listen_port = Some(port);
+        self
+    }
+
+    pub fn listen_port(&self) -> Option<u16> {
+        self.listen_port
+    }
+
+    pub fn set_browser_open_allowed(&mut self, allowed: bool) -> &mut Self {
+        self.browser_open_allowed = allowed;
+        self
+    }
+
+    pub fn sse_client_connected(&mut self) {
+        self.sse_clients += 1;
+    }
+
+    pub fn sse_client_disconnected(&mut self) {
+        self.sse_clients = self.sse_clients.saturating_sub(1);
+    }
+
+    /// True when an external open (e.g. an MCP `open_markdown_files` call)
+    /// should bring the preview up in the user's default browser: browsers
+    /// are allowed and no preview client is currently connected.
+    pub fn should_open_preview(&self) -> bool {
+        self.browser_open_allowed && self.sse_clients == 0
     }
 
     fn reload_file(&mut self, file: &Path, mut buffer: BytesMut, html: String) -> &mut Self {
@@ -551,7 +728,7 @@ impl InnerState {
     }
 }
 
-type AppState = Mutex<InnerState>;
+pub type AppState = Mutex<InnerState>;
 
 #[cfg(test)]
 mod tests {
@@ -572,21 +749,28 @@ mod tests {
         (temp_dir, file_path)
     }
 
+    /// A platform-agnostic path used purely as a map key / value — these
+    /// tests never touch the filesystem, so the path only needs to be a
+    /// valid relative `PathBuf` on any OS (no Unix-absolute literals).
+    fn dummy_path(name: &str) -> PathBuf {
+        PathBuf::from("glypho-test").join(name)
+    }
+
     // ==================== InnerState Tests ====================
 
     #[test]
     fn test_inner_state_new() {
-        let file_path = PathBuf::from("/tmp/test.md");
+        let file_path = dummy_path("test.md");
         let state = InnerState::new(file_path.clone());
 
-        assert_eq!(state.active_file, file_path);
+        assert_eq!(state.active_file, Some(file_path.clone()));
         assert!(state.files.contains_key(&file_path));
         assert!(state.watched_files.is_empty());
     }
 
     #[test]
     fn test_inner_state_new_initializes_buffer() {
-        let file_path = PathBuf::from("/tmp/test.md");
+        let file_path = dummy_path("test.md");
         let state = InnerState::new(file_path.clone());
 
         let buffer = state.files.get(&file_path).unwrap();
@@ -595,8 +779,36 @@ mod tests {
     }
 
     #[test]
+    fn test_inner_state_empty() {
+        let state = InnerState::empty();
+
+        assert_eq!(state.active_file, None);
+        assert!(state.files.is_empty());
+        assert!(state.watched_files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_open_file_tracks_and_activates() {
+        let (_temp_dir, file_path) = create_temp_markdown_file("# Open me");
+        let state = Arc::new(Mutex::new(InnerState::empty()));
+
+        open_file(
+            State(state.clone()),
+            extract::Json(AddFileRequest {
+                file: file_path.clone(),
+            }),
+        )
+        .await;
+
+        let canonical = file_path.canonicalize().unwrap();
+        let guard = state.lock().await;
+        assert_eq!(guard.active_file, Some(canonical.clone()));
+        assert!(guard.files.contains_key(&canonical));
+    }
+
+    #[test]
     fn test_inner_state_reload_file() {
-        let file_path = PathBuf::from("/tmp/test.md");
+        let file_path = dummy_path("test.md");
         let mut state = InnerState::new(file_path.clone());
 
         let buffer = BytesMut::with_capacity(100);
@@ -610,7 +822,7 @@ mod tests {
 
     #[test]
     fn test_inner_state_reload_file_clears_old_content() {
-        let file_path = PathBuf::from("/tmp/test.md");
+        let file_path = dummy_path("test.md");
         let mut state = InnerState::new(file_path.clone());
 
         // First reload
@@ -706,7 +918,10 @@ fn main() {
 
     #[test]
     fn test_inner_state_render_file_not_found() {
-        let file_path = PathBuf::from("/nonexistent/path/file.md");
+        // A path that provably does not exist on any OS: an untouched file
+        // inside a fresh temp directory.
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("definitely-missing.md");
         let mut state = InnerState::new(file_path.clone());
 
         let result = state.render(&file_path);
@@ -759,11 +974,11 @@ $$
     #[test]
     fn test_signals_creation() {
         let signals = Signals {
-            file: Some(PathBuf::from("/path/to/file.md")),
+            file: Some(dummy_path("file.md")),
             first: true,
         };
 
-        assert_eq!(signals.file, Some(PathBuf::from("/path/to/file.md")));
+        assert_eq!(signals.file, Some(dummy_path("file.md")));
         assert!(signals.first);
     }
 
@@ -783,10 +998,10 @@ $$
     #[test]
     fn test_add_file_request_creation() {
         let request = AddFileRequest {
-            file: PathBuf::from("/path/to/new_file.md"),
+            file: dummy_path("new_file.md"),
         };
 
-        assert_eq!(request.file, PathBuf::from("/path/to/new_file.md"));
+        assert_eq!(request.file, dummy_path("new_file.md"));
     }
 
     #[test]
@@ -810,13 +1025,13 @@ $$
     #[test]
     fn test_signal_events_updated_file_clone() {
         let event = SignalEvents::UpdatedFile {
-            updated_file: PathBuf::from("/test.md"),
+            updated_file: dummy_path("test.md"),
             html: "<p>Test</p>".to_string(),
         };
         let cloned = event.clone();
 
         if let SignalEvents::UpdatedFile { updated_file, html } = cloned {
-            assert_eq!(updated_file, PathBuf::from("/test.md"));
+            assert_eq!(updated_file, dummy_path("test.md"));
             assert_eq!(html, "<p>Test</p>");
         } else {
             panic!("Expected UpdatedFile variant");
@@ -835,7 +1050,7 @@ $$
         let events: Vec<SignalEvents> = vec![
             SignalEvents::AddedNewFile,
             SignalEvents::UpdatedFile {
-                updated_file: PathBuf::from("/test.md"),
+                updated_file: dummy_path("test.md"),
                 html: String::new(),
             },
             SignalEvents::ActiveFileChanged,
@@ -848,7 +1063,7 @@ $$
 
     #[tokio::test]
     async fn test_event_sender_broadcast() {
-        let file_path = PathBuf::from("/tmp/test.md");
+        let file_path = dummy_path("test.md");
         let state = InnerState::new(file_path);
 
         let mut receiver = state.event_sender.subscribe();
@@ -863,7 +1078,7 @@ $$
 
     #[tokio::test]
     async fn test_event_sender_multiple_subscribers() {
-        let file_path = PathBuf::from("/tmp/test.md");
+        let file_path = dummy_path("test.md");
         let state = InnerState::new(file_path);
 
         let mut receiver1 = state.event_sender.subscribe();
@@ -891,13 +1106,13 @@ $$
         let file_path1 = file_path.clone();
         let handle1 = tokio::spawn(async move {
             let guard = state1.lock().await;
-            assert_eq!(guard.active_file, file_path1);
+            assert_eq!(guard.active_file, Some(file_path1));
         });
 
         let file_path2 = file_path.clone();
         let handle2 = tokio::spawn(async move {
             let guard = state2.lock().await;
-            assert_eq!(guard.active_file, file_path2);
+            assert_eq!(guard.active_file, Some(file_path2));
         });
 
         handle1.await.unwrap();
@@ -982,6 +1197,15 @@ Custom HTML content
         assert!(html.contains("<div") || html.contains("custom"));
     }
 
+    #[test]
+    fn test_file_chips_html_active_and_click_preserved() {
+        let a = PathBuf::from("/tmp/a.md");
+        let b = PathBuf::from("/tmp/b.md");
+        let html = file_chips_html(&[a.clone(), b], Some(&a));
+        assert!(html.contains("<button class='file-chip active' data-on:click=\"$file = '/tmp/a.md';@get('/update')\">a.md</button>"));
+        assert!(html.contains("<button class='file-chip' data-on:click=\"$file = '/tmp/b.md';@get('/update')\">b.md</button>"));
+        assert_eq!(file_chips_html(&[], None), "");
+    }
     // ==================== File Operations Tests ====================
 
     #[tokio::test]
@@ -1025,13 +1249,13 @@ Custom HTML content
         // Change active file
         {
             let mut guard = state.lock().await;
-            guard.active_file = file2.clone();
+            guard.active_file = Some(file2.clone());
         }
 
         // Verify active file changed
         {
             let guard = state.lock().await;
-            assert_eq!(guard.active_file, file2);
+            assert_eq!(guard.active_file, Some(file2));
         }
     }
 
@@ -1070,6 +1294,130 @@ Custom HTML content
         assert!(result.is_ok());
         let html = result.unwrap();
         assert!(html.len() > content.len()); // HTML should be longer due to tags
+    }
+
+    // ==================== scan_markdown_files Tests ====================
+
+    /// Build a temp directory laid out as a git repo (the `ignore` crate only
+    /// applies `.gitignore` inside a repository) with a mix of Markdown and
+    /// non-Markdown files.
+    fn create_scan_fixture() -> (TempDir, PathBuf) {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+
+        // `.git` marker so `.gitignore` is honored
+        std::fs::create_dir(root.join(".git")).unwrap();
+
+        std::fs::write(root.join("a.md"), "# A").unwrap();
+        std::fs::write(root.join("b.markdown"), "# B").unwrap();
+        std::fs::write(root.join("c.txt"), "not markdown").unwrap();
+
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("nested.md"), "# Nested").unwrap();
+
+        std::fs::create_dir(root.join(".hidden")).unwrap();
+        std::fs::write(root.join(".hidden").join("secret.md"), "# Hidden").unwrap();
+
+        std::fs::write(root.join("ignored.md"), "# Ignored").unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.md\n").unwrap();
+
+        let root = root.to_path_buf();
+        (temp_dir, root)
+    }
+
+    #[test]
+    fn scan_finds_md_and_markdown_only() {
+        let (_temp_dir, root) = create_scan_fixture();
+        let files = scan_markdown_files(&root);
+        let names: Vec<_> = files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect();
+
+        assert!(names.contains(&"a.md".to_owned()));
+        assert!(names.contains(&"b.markdown".to_owned()));
+        assert!(!names.contains(&"c.txt".to_owned()));
+    }
+
+    #[test]
+    fn scan_includes_nested_directories() {
+        let (_temp_dir, root) = create_scan_fixture();
+        let files = scan_markdown_files(&root);
+        assert!(files.iter().any(|p| p.ends_with("sub/nested.md")));
+    }
+
+    #[test]
+    fn scan_skips_hidden_directories() {
+        let (_temp_dir, root) = create_scan_fixture();
+        let files = scan_markdown_files(&root);
+        assert!(
+            !files
+                .iter()
+                .any(|p| p.to_string_lossy().contains(".hidden"))
+        );
+    }
+
+    #[test]
+    fn scan_respects_gitignore() {
+        let (_temp_dir, root) = create_scan_fixture();
+        let files = scan_markdown_files(&root);
+        assert!(!files.iter().any(|p| p.ends_with("ignored.md")));
+    }
+
+    #[test]
+    fn scan_returns_sorted_results() {
+        let (_temp_dir, root) = create_scan_fixture();
+        let files = scan_markdown_files(&root);
+        let mut sorted = files.clone();
+        sorted.sort();
+        assert_eq!(files, sorted);
+    }
+
+    // ==================== Preview open state Tests ====================
+
+    #[test]
+    fn test_sse_client_counting() {
+        let mut state = InnerState::new(dummy_path("test.md"));
+        assert!(state.should_open_preview(), "no clients yet");
+
+        state.sse_client_connected();
+        state.sse_client_connected();
+        assert!(!state.should_open_preview(), "clients connected");
+
+        state.sse_client_disconnected();
+        assert!(!state.should_open_preview(), "one client left");
+
+        state.sse_client_disconnected();
+        assert!(state.should_open_preview(), "all clients gone");
+    }
+
+    #[test]
+    fn test_sse_client_disconnect_saturates_at_zero() {
+        let mut state = InnerState::new(dummy_path("test.md"));
+        state.sse_client_disconnected();
+        state.sse_client_disconnected();
+        assert!(
+            state.should_open_preview(),
+            "count must not underflow below zero"
+        );
+    }
+
+    #[test]
+    fn test_should_open_preview_respects_no_browser() {
+        let mut state = InnerState::new(dummy_path("test.md"));
+        state.set_browser_open_allowed(false);
+        assert!(
+            !state.should_open_preview(),
+            "--no-browser must suppress auto-open even with no clients"
+        );
+    }
+
+    #[test]
+    fn test_listen_port_defaults_unset() {
+        let mut state = InnerState::new(dummy_path("test.md"));
+        assert!(state.listen_port().is_none());
+        state.set_listen_port(3999);
+        assert_eq!(state.listen_port(), Some(3999));
     }
 
     // ==================== Parameterized Tests ====================

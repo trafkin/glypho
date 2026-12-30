@@ -8,6 +8,8 @@
     "build": "parcel build"
   },
   "devDependencies": {
+    "@mathjax/mathjax-newcm-font": "4.1.3",
+    "mathjax": "4.1.3",
     "parcel": "^2.14.0",
     "process": "^0.11.10"
   }
